@@ -1,0 +1,12 @@
+{
+  "name": "read-aloud",
+  "private": true,
+  "description": "Dev tooling for the Read Aloud Orca plugin. The plugin itself has zero runtime dependencies (Orca loads src/*.ts(x) directly).",
+  "scripts": {
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

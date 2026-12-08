@@ -3,27 +3,129 @@
   "id": "read-aloud",
   "name": "Read Aloud",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "在侧边栏逐句朗读 AI 回复：清洗 Markdown 噪音、智能分句、逐句高亮跟读，支持 Edge 神经语音与系统离线语音，可复制即读。为阅读障碍与 ADHD 用户降低长回复的阅读负担。",
+  "author": {
+    "name": "zhangxiaolong"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/lornezhang66/read-aloud",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.248"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ],
   "contributes": {
     "panels": [
       {
         "id": "read-aloud",
         "title": "Read Aloud",
-        "icon": "blocks",
+        "icon": "book",
         "entry": "src/panel.tsx",
         "ui": "components"
       }
+    ],
+    "commands": [
+      {
+        "id": "read-aloud.readClipboard",
+        "title": "Read Aloud: 朗读剪贴板",
+        "when": "global"
+      },
+      {
+        "id": "read-aloud.togglePlayPause",
+        "title": "Read Aloud: 播放/暂停",
+        "when": "global"
+      },
+      {
+        "id": "read-aloud.stop",
+        "title": "Read Aloud: 停止朗读",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "read-aloud.togglePlayPause",
+        "key": "Alt+R",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "read-aloud-status",
+        "text": "待机",
+        "icon": "play",
+        "tooltip": "Read Aloud：点击播放/暂停",
+        "command": "read-aloud.togglePlayPause"
+      }
+    ],
+    "settings": [
+      {
+        "key": "engine",
+        "title": "语音引擎",
+        "description": "auto 优先使用 Edge 神经语音，网络不可用时自动回退系统离线语音；system 只用系统离线语音；edge 只用 Edge 神经语音（失败时直接报错）。",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "edge",
+          "system"
+        ],
+        "enumLabels": [
+          "自动（Edge 优先，自动回退）",
+          "Edge 神经语音（在线）",
+          "系统离线语音"
+        ]
+      },
+      {
+        "key": "rate",
+        "title": "语速",
+        "description": "1 为正常语速，最高 2.0x。切换后当前句立即按新语速重新合成播放。",
+        "type": "number",
+        "default": 1,
+        "enum": [
+          1,
+          1.25,
+          1.5,
+          1.75,
+          2
+        ],
+        "enumLabels": [
+          "1.0x",
+          "1.25x",
+          "1.5x",
+          "1.75x",
+          "2.0x"
+        ]
+      },
+      {
+        "key": "voice",
+        "title": "音色",
+        "description": "留空使用引擎默认音色。面板中也可切换。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "autoReadOnCopy",
+        "title": "复制自动开读",
+        "description": "检测到剪贴板出现新文本时自动朗读。复制代码时可在面板一键关闭。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "skipCodeBlocks",
+        "title": "跳过代码块",
+        "description": "朗读时跳过代码块，只念一句占位提示。",
+        "type": "boolean",
+        "default": true
+      }
     ]
-  },
-  "capabilities": [
-    {
-      "kind": "storage:own"
-    }
-  ]
+  }
 }
