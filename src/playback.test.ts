@@ -124,6 +124,22 @@ describe('pause / resume / stop', () => {
 })
 
 describe('jump / interrupt', () => {
+  test('late completion from old run does not clear the new run stop handle', async () => {
+    const pending: Array<(outcome: 'done' | 'interrupted') => void> = []
+    let stops = 0
+    const speaker: Speaker = {
+      speak: () => new Promise((resolve) => pending.push(resolve)),
+      stop: () => { stops += 1 }
+    }
+    const c = new PlaybackController({ speaker, onUpdate: () => {}, onError: () => {} })
+    c.start(sents(['一', '二']))
+    c.jump(1)
+    pending[0]('interrupted')
+    await Promise.resolve()
+    c.stop()
+    assert.equal(stops, 2)
+    pending[1]('interrupted')
+  })
   test('clicking another sentence interrupts the current one and starts there', async () => {
     const sp = manualSpeaker()
     const c = new PlaybackController({ speaker: sp, onUpdate: () => {}, onError: () => {} })

@@ -21,6 +21,7 @@ export interface PlaybackDeps {
   speaker: Speaker
   onUpdate: (snapshot: PlaybackSnapshot) => void
   onError: (message: string) => void
+  onLog?: (message: string) => void
 }
 
 export class PlaybackController {
@@ -56,13 +57,13 @@ export class PlaybackController {
   /** Loads sentences and plays from `fromIndex` (advancing over code items). */
   start(sentences: Sentence[], fromIndex = 0): void {
     this.sentences = sentences
-    this.jump(fromIndex)
+    this.jump(fromIndex, '新文本')
   }
 
   /** Interrupts whatever runs and starts playback at `index`. */
-  jump(index: number): void {
+  jump(index: number, reason = '切句'): void {
     this.gen += 1
-    this.interruptActive()
+    this.interruptActive(reason)
     if (this.sentences.length === 0) {
       this.mode = 'idle'
       this.index = 0
@@ -78,7 +79,7 @@ export class PlaybackController {
   pause(): void {
     if (this.mode !== 'playing') return
     this.gen += 1
-    this.interruptActive()
+    this.interruptActive('暂停')
     this.mode = 'paused'
     this.emit()
   }
@@ -90,7 +91,7 @@ export class PlaybackController {
 
   stop(): void {
     this.gen += 1
-    this.interruptActive()
+    this.interruptActive('用户停止')
     this.mode = 'idle'
     this.index = 0
     this.emit()
@@ -104,7 +105,7 @@ export class PlaybackController {
     this.rate = rate
     if (this.mode === 'playing') {
       this.gen += 1
-      this.interruptActive()
+      this.interruptActive('语速变更')
       void this.run(this.gen, this.index)
     }
   }
@@ -116,13 +117,14 @@ export class PlaybackController {
   /** Cancels everything; pending speak resolves 'interrupted'. */
   dispose(): void {
     this.gen += 1
-    this.interruptActive()
+    this.interruptActive('worker 卸载')
     this.mode = 'idle'
     this.index = 0
     this.sentences = []
   }
 
-  private interruptActive(): void {
+  private interruptActive(reason: string): void {
+    if (this.active) this.deps.onLog?.(`中断当前句：${reason}（index=${this.index + 1}, run=${this.gen - 1}）`)
     this.active?.stop()
     this.active = null
   }
@@ -150,8 +152,8 @@ export class PlaybackController {
         continue
       }
       let outcome: 'done' | 'interrupted'
+      const handle = { stop: () => this.speaker.stop() }
       try {
-        const handle = { stop: () => this.speaker.stop() }
         this.active = handle
         outcome = await this.speaker.speak(sentence.text, { rate: this.rate, voice: this.voice })
       } catch (err) {
@@ -163,10 +165,11 @@ export class PlaybackController {
         this.emit()
         return
       }
-      this.active = null
+      if (this.active === handle) this.active = null
       if (gen !== this.gen) return // superseded by stop/pause/jump/rate
       if (outcome === 'interrupted') {
         // Interruption without a newer generation: treat as stop.
+        this.deps.onLog?.(`非预期 interrupted：index=${i + 1}, run=${gen}`)
         this.mode = 'idle'
         this.index = 0
         this.emit()

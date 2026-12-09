@@ -48,25 +48,34 @@ export function edgeVoiceLabel(voice: string): string {
   return EDGE_VOICE_LABELS[id] ?? id
 }
 
-class EdgeSpeaker implements EngineSpeaker {
+export class EdgeSpeaker implements EngineSpeaker {
   readonly id = 'edge'
   readonly label = 'Edge 神经语音（在线）'
   private readonly synth: EdgeSynthesizer
   private readonly player: WindowsMp3Player | SimpleAudioPlayer
   private readonly log: (msg: string) => void
+  private generation = 0
 
-  constructor(log: (msg: string) => void = () => {}) {
+  constructor(
+    log: (msg: string) => void = () => {},
+    synth?: EdgeSynthesizer,
+    player?: WindowsMp3Player | SimpleAudioPlayer
+  ) {
     this.log = log
-    this.synth = new EdgeSynthesizer(log)
-    if (process.platform === 'win32') this.player = new WindowsMp3Player()
-    else this.player = new SimpleAudioPlayer()
+    this.synth = synth ?? new EdgeSynthesizer(log)
+    this.player = player ?? (process.platform === 'win32' ? new WindowsMp3Player(log) : new SimpleAudioPlayer())
   }
 
   async speak(text: string, opts: { rate: number; voice: string }): Promise<'done' | 'interrupted'> {
+    const generation = ++this.generation
     const file = await this.synth.synthesize(text, { voice: opts.voice || DEFAULT_EDGE_VOICE, rate: opts.rate })
+    if (generation !== this.generation) {
+      this.log('播放结束：interrupted（合成期间被停止或切句）')
+      return 'interrupted'
+    }
     this.log(`开始播放合成音频（${file}）`)
     const outcome = await this.player.play(file)
-    this.log(`播放结束：${outcome}`)
+    this.log(`播放结束：${outcome}${outcome === 'interrupted' ? '（播放器中断，查看 MCI job 日志）' : ''}`)
     return outcome
   }
 
@@ -87,6 +96,7 @@ class EdgeSpeaker implements EngineSpeaker {
   }
 
   stop(): void {
+    this.generation += 1
     this.player.stop()
   }
 

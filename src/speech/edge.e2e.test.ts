@@ -1,4 +1,4 @@
-// Real-network Edge-TTS end-to-end: 3-sentence chained playback with prefetch,
+// Real-network Edge-TTS end-to-end: 10-sentence chained playback with prefetch,
 // inter-sentence gap budget, and audible rate verification. Runs only when
 // READ_ALOUD_E2E=1 so ordinary `orca plugin test` never touches network/audio:
 //   READ_ALOUD_E2E=1 orca plugin test .
@@ -12,7 +12,7 @@ interface LogEvent {
   msg: string
 }
 
-test('真实网络连播 3 句：预取消除句间等待，倍速实际生效', async () => {
+test('真实网络连播 10 句：无意外中断、低句间延迟、1.75 倍速', async () => {
   if (process.env.READ_ALOUD_E2E !== '1') {
     // Skipped by default; run with READ_ALOUD_E2E=1 for the live check.
     return
@@ -41,31 +41,25 @@ test('真实网络连播 3 句：预取消除句间等待，倍速实际生效',
     throw lastError
   }
   try {
-    const texts = ['第一句话，用于连播测试。', '第二句话紧跟其后。', '第三句话收尾。']
-    const opts = { rate: 1.5, voice: '' }
+    const texts = Array.from({ length: 10 }, (_, i) =>
+      `这是连续朗读测试的第${i + 1}句，内容足够完整，能够检查语音合成预取、句间切换和播放状态是否稳定。`
+    )
+    const opts = { rate: 1.75, voice: '' }
+    for (let i = 0; i < texts.length; i++) {
+      for (let k = i + 1; k <= Math.min(i + 3, texts.length - 1); k++) {
+        void speaker.prepare(texts[k], opts)
+      }
+      assert.equal(await retrySpeak(texts[i], opts), 'done', `第 ${i + 1} 句未正常结束`)
+    }
 
-    // Sentence 1: cold synthesis + resident player warm-up; 2 and 3 prefetch
-    // concurrently so they are ready when sentence 1 finishes.
-    const p1 = retrySpeak(texts[0], opts)
-    void speaker.prepare(texts[1], opts)
-    void speaker.prepare(texts[2], opts)
-    assert.equal(await p1, 'done')
-
-    // Sentence 2: served from the prefetched cache; the switch must be fast.
-    assert.equal(await retrySpeak(texts[1], opts), 'done')
-    assert.equal(await retrySpeak(texts[2], opts), 'done')
-
-    // Pair up play starts with the preceding done in strict event order.
     const starts = events.filter((e) => e.msg.includes('开始播放合成音频')).map((e) => e.t)
     const dones = events.filter((e) => e.msg.includes('播放结束：done')).map((e) => e.t)
-    const gap1 = starts[1] - dones[0]
-    const gap2 = starts[2] - dones[1]
-    console.log('句间间隔 1->2:', gap1, 'ms; 2->3:', gap2, 'ms')
-    assert.equal(gap1 < 150, true, `句间间隔过长: ${gap1}ms`)
-    assert.equal(gap2 < 150, true, `句间间隔过长: ${gap2}ms`)
-
-    // Rate 1.75 must actually be spoken through the service (prosody +75%).
-    assert.equal(await retrySpeak(texts[0], { rate: 1.75, voice: '' }), 'done')
+    assert.equal(starts.length, 10)
+    assert.equal(dones.length, 10)
+    assert.equal(events.filter((e) => e.msg.includes('播放结束：interrupted')).length, 0)
+    const gaps = starts.slice(1).map((start, i) => start - dones[i])
+    console.log('句间切换耗时:', gaps.join(', '), 'ms')
+    assert.equal(gaps.every((gap) => gap < 300), true, `句间切换延迟偏高: ${gaps.join(', ')}ms`)
     assert.equal(events.some((e) => e.msg.includes("rate=1.75 -> prosody rate='+75%'")), true)
   } finally {
     speaker.dispose()

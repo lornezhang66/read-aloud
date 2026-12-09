@@ -43,8 +43,8 @@ const MCI_RESIDENT_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 Add-Type -Namespace Native -Name WinMM -MemberDefinition '[DllImport("winmm.dll")] public static extern int mciSendString(string cmd, System.Text.StringBuilder ret, int retSize, IntPtr hwnd);'
 $sync = [hashtable]::Synchronized(@{})
-$sync.stop = $false
-$sync.playing = $false
+$sync.stopId = ''
+$sync.playingId = ''
 $sync.prevAlias = ''
 $sync.out = [Console]::Out
 
@@ -74,17 +74,22 @@ $playScript = {
       $sync.out.WriteLine((@{ event = 'error'; id = $id; message = ('MCI open failed: ' + $r) } | ConvertTo-Json -Compress))
       return
     }
-    [void][Native.WinMM]::mciSendString(('play ' + $alias), $sb, 256, [IntPtr]::Zero)
+    $r = [Native.WinMM]::mciSendString(('play ' + $alias), $sb, 256, [IntPtr]::Zero)
+    if ($r -ne 0) { throw ('MCI play failed: ' + $r) }
     $retiredPrev = $false
+    $sawPlaying = $false
+    $started = [System.Diagnostics.Stopwatch]::StartNew()
     while ($true) {
-      if ($sync.stop) {
+      if ($sync.stopId -eq $id) {
         [void][Native.WinMM]::mciSendString(('close ' + $alias), $sb, 256, [IntPtr]::Zero)
-        $sync.out.WriteLine((@{ event = 'interrupted'; id = $id } | ConvertTo-Json -Compress))
+        $sync.out.WriteLine((@{ event = 'interrupted'; id = $id; reason = 'targeted STOP' } | ConvertTo-Json -Compress))
         return
       }
       $sb2 = New-Object System.Text.StringBuilder(256)
-      [void][Native.WinMM]::mciSendString(('status ' + $alias + ' mode'), $sb2, 256, [IntPtr]::Zero)
+      $r = [Native.WinMM]::mciSendString(('status ' + $alias + ' mode'), $sb2, 256, [IntPtr]::Zero)
+      if ($r -ne 0) { throw ('MCI status failed: ' + $r) }
       $mode = $sb2.ToString()
+      if ($mode -eq 'playing') { $sawPlaying = $true }
       if ($mode -eq 'playing' -and -not $retiredPrev) {
         if ($sync.prevAlias -and $sync.prevAlias -ne $alias) {
           [void][Native.WinMM]::mciSendString(('close ' + $sync.prevAlias), $sb, 256, [IntPtr]::Zero)
@@ -93,6 +98,12 @@ $playScript = {
         $retiredPrev = $true
       }
       if ($mode -eq 'stopped') {
+        # The driver can report stopped briefly before it starts rendering.
+        if (-not $sawPlaying -and $started.ElapsedMilliseconds -lt 300) {
+          Start-Sleep -Milliseconds 20
+          continue
+        }
+        if (-not $sawPlaying) { throw 'MCI never entered playing mode' }
         # Sentence finished: keep THIS device open so the driver stays loaded;
         # the next play retires it once its own device starts rendering.
         if (-not $retiredPrev) {
@@ -107,9 +118,10 @@ $playScript = {
       Start-Sleep -Milliseconds 40
     }
   } catch {
+    [void][Native.WinMM]::mciSendString(('close ' + $alias), $sb, 256, [IntPtr]::Zero)
     $sync.out.WriteLine((@{ event = 'error'; id = $id; message = ($_ | Out-String) } | ConvertTo-Json -Compress))
   } finally {
-    $sync.playing = $false
+    if ($sync.playingId -eq $id) { $sync.playingId = '' }
   }
 }
 
@@ -123,15 +135,20 @@ while ($true) {
     [void][Native.WinMM]::mciSendString('close all', $sb, 256, [IntPtr]::Zero)
     break
   }
-  if ($cmd -eq 'stop') { $sync.stop = $true; continue }
+  if ($cmd -eq 'stop') {
+    if ($msg.id -and $sync.playingId -eq [string]$msg.id) { $sync.stopId = [string]$msg.id }
+    continue
+  }
   if ($cmd -eq 'play') {
-    # PLAY implies stopping the previous sentence: wait for it to observe the
-    # stop flag (max 2s) so two runspaces never play over each other.
-    $sync.stop = $true
+    if ($sync.playingId) { $sync.stopId = $sync.playingId }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($sync.playing -and $sw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 5 }
-    $sync.stop = $false
-    $sync.playing = $true
+    while ($sync.playingId -and $sw.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 5 }
+    if ($sync.playingId) {
+      $sync.out.WriteLine((@{ event = 'error'; id = [string]$msg.id; message = 'MCI previous job did not stop within 2s' } | ConvertTo-Json -Compress))
+      continue
+    }
+    $sync.stopId = ''
+    $sync.playingId = [string]$msg.id
     # Use the pre-warmed STA runspace (its creation cost was paid at startup)
     # and mint the next one so the following sentence also dispatches instantly.
     $ps = $idle
@@ -329,14 +346,18 @@ export class MciProtocol {
   private currentId: string | null = null
   private seq = 0
 
-  constructor(private readonly send: (msg: Record<string, unknown>) => void) {}
+  constructor(
+    private readonly send: (msg: Record<string, unknown>) => void,
+    private readonly log: (message: string) => void = () => {}
+  ) {}
 
   play(file: string): Promise<'done' | 'interrupted'> {
     // PLAY implies stop-previous: the host script waits for the old sentence
     // to observe the stop before opening the new file.
-    if (this.currentId) this.send({ cmd: 'stop' })
+    if (this.currentId) this.send({ cmd: 'stop', id: this.currentId })
     const id = `p${++this.seq}`
     this.currentId = id
+    this.log(`MCI PLAY job=${id}`)
     return new Promise<'done' | 'interrupted'>((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
       this.send({ cmd: 'play', id, file })
@@ -344,12 +365,15 @@ export class MciProtocol {
   }
 
   stop(): void {
-    this.send({ cmd: 'stop' })
+    if (this.currentId) {
+      this.log(`MCI STOP job=${this.currentId}`)
+      this.send({ cmd: 'stop', id: this.currentId })
+    }
   }
 
   /** Feeds one stdout line from the host. */
   onLine(line: string): void {
-    let msg: { event?: string; id?: string; message?: string }
+    let msg: { event?: string; id?: string; message?: string; reason?: string }
     try {
       msg = JSON.parse(line)
     } catch {
@@ -359,7 +383,11 @@ export class MciProtocol {
     const id = msg.id ?? ''
     if (event === 'ready') return
     const pending = this.pending.get(id)
-    if (!pending) return
+    if (!pending) {
+      this.log(`MCI 忽略过期回包 job=${id} event=${event}`)
+      return
+    }
+    this.log(`MCI 回包 job=${id} event=${event}${msg.reason ? ` reason=${msg.reason}` : ''}${msg.message ? ` message=${msg.message.trim()}` : ''}`)
     this.pending.delete(id)
     if (this.currentId === id) this.currentId = null
     if (event === 'done') pending.resolve('done')
@@ -385,10 +413,11 @@ export class WindowsMp3Player {
   private exited = true
   private starting: Promise<ChildProcess> | null = null
   private disposed = false
+  private stopVersion = 0
   private readonly log: (msg: string) => void
   private protocol = new MciProtocol((msg) => {
     if (this.child && !this.exited) writeLine(this.child, msg)
-  })
+  }, (message) => this.log(message))
 
   constructor(log: (msg: string) => void = () => {}) {
     this.log = log
@@ -401,24 +430,33 @@ export class WindowsMp3Player {
 
   async play(file: string): Promise<'done' | 'interrupted'> {
     if (this.disposed) throw new Error('播放器已释放')
+    const version = this.stopVersion
     await this.ensureHost()
+    if (this.disposed || version !== this.stopVersion) {
+      this.log('取消尚未送入 MCI 的旧 PLAY（预启动期间收到 STOP）')
+      return 'interrupted'
+    }
     this.log('常驻播放进程接收 PLAY')
     const outcome = this.protocol.play(file)
-    // Safety net: a sentence never renders longer than this even at slow rates.
-    return Promise.race([
-      outcome,
-      new Promise<'interrupted'>((resolve) => {
-        setTimeout(() => {
-          if (this.disposed) return
-          this.log('播放超时保护触发')
-          this.stop()
-          resolve('interrupted')
-        }, 120000)
-      })
-    ])
+    let timer: ReturnType<typeof setTimeout>
+    try {
+      return await Promise.race([
+        outcome,
+        new Promise<'interrupted'>((resolve) => {
+          timer = setTimeout(() => {
+            this.log('播放超时保护触发（120000ms）')
+            this.stop()
+            resolve('interrupted')
+          }, 120000)
+        })
+      ])
+    } finally {
+      clearTimeout(timer!)
+    }
   }
 
   stop(): void {
+    this.stopVersion += 1
     this.protocol.stop()
   }
 
@@ -443,9 +481,11 @@ export class WindowsMp3Player {
     if (this.child && !this.exited) return this.child
     if (this.starting) return this.starting
     this.starting = this.spawnHost()
-    const child = await this.starting
-    this.starting = null
-    return child
+    try {
+      return await this.starting
+    } finally {
+      this.starting = null
+    }
   }
 
   private async spawnHost(): Promise<ChildProcess> {

@@ -96,7 +96,7 @@ orca plugin dev watch .      # 加载进 Orca，热重载 + 截图
 # 1. 推送仓库（替换为你的 GitHub 仓库地址）
 git remote add origin https://github.com/<owner>/orca-read-aloud.git
 git push -u origin main
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.1 && git push origin v0.1.1
 
 # 2. 仓库主题加上 orca-plugin（Catalog 抓取标记）
 gh repo edit --add-topic orca-plugin

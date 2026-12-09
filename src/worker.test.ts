@@ -182,6 +182,29 @@ describe('settings', () => {
 })
 
 describe('clipboard auto-read', () => {
+  test('an in-flight clipboard read cannot replace a manual playback', async () => {
+    process.env.READ_ALOUD_POLL_MS = '25'
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    main.ReadAloudPlugin.clipboardOverride = async () => {
+      await gate
+      return '旧剪贴板文本，与手动朗读的内容不同。'
+    }
+    try {
+      const { worker } = await boot(makeHost({ autoReadOnCopy: true }))
+      await worker.request('state.get')
+      await worker.request('text.play', { text: '手动请求的朗读内容，需要保持。' })
+      release()
+      await settle(120)
+      const answer = await worker.request('state.get')
+      assert.equal(answer.state.sentences[0].text.includes('手动请求'), true)
+      assert.equal(worker.logs.some((l) => l.includes('检测到新剪贴板')), false)
+      await worker.deactivate()
+    } finally {
+      process.env.READ_ALOUD_POLL_MS = '0'
+      main.ReadAloudPlugin.clipboardOverride = null
+    }
+  })
   test('new clipboard text under the fake engine starts playback', async () => {
     process.env.READ_ALOUD_POLL_MS = '25'
     try {

@@ -229,6 +229,22 @@ export interface PrepareOptions {
   skipCodeBlocks: boolean
 }
 
+/** Fold small speech fragments into the next substantial item, without crossing code. */
+function mergeShortFragments(sentences: Sentence[]): Sentence[] {
+  for (let i = sentences.length - 2; i >= 0; i--) {
+    const current = sentences[i]
+    const next = sentences[i + 1]
+    if (current.kind !== 'text' || next.kind !== 'text') continue
+    const a = Array.from(current.text).length
+    const b = Array.from(next.text).length
+    if (a <= 11 && b >= 12 && a + b <= MAX_SENTENCE_LENGTH) {
+      next.text = `${current.text} ${next.text}`
+      sentences.splice(i, 1)
+    }
+  }
+  return sentences
+}
+
 /**
  * Turn an AI reply (markdown) into a list of readable items:
  * cleaned sentences plus one placeholder item per skipped code block.
@@ -276,12 +292,12 @@ export function prepareSentences(source: string, options: PrepareOptions): Sente
     const cleaned = cleanInline(cleanedLines.join('\n'))
     for (const piece of splitParagraph(cleaned)) {
       for (const s of splitLongSentence(piece)) {
-        if (sentences.length >= MAX_SENTENCES) return sentences
+        if (sentences.length >= MAX_SENTENCES) return mergeShortFragments(sentences)
         sentences.push({ kind: 'text', text: Array.from(s).slice(0, HARD_SENTENCE_CAP).join('') })
       }
     }
   }
-  return sentences
+  return mergeShortFragments(sentences)
 }
 
 /** True when the cleaned text is long enough to be worth reading aloud. */

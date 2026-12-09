@@ -94,6 +94,7 @@ export class ReadAloudPlugin {
   private lastClipboardSeen: string | null = null
   private clipboardBaselined = false
   private pollBusy = false
+  private clipboardEpoch = 0
   private disposed = false
   /** Resolves once init() finished loading settings and stored content. */
   private ready: Promise<void> = Promise.resolve()
@@ -106,7 +107,8 @@ export class ReadAloudPlugin {
       onError: (message) => {
         this.error = message
         this.pushState()
-      }
+      },
+      onLog: (message) => this.log(message)
     })
   }
 
@@ -458,6 +460,8 @@ export class ReadAloudPlugin {
   }
 
   private playText(text: string, origin: 'manual' | 'clipboard'): void {
+    this.clipboardEpoch += 1
+    this.log(`开始新文本：${origin === 'clipboard' ? '检测到新剪贴板' : '手动请求'}（${Array.from(text).length} 字）`)
     this.error = null
     this.notice = null
     this.stickyFailure = false
@@ -474,7 +478,11 @@ export class ReadAloudPlugin {
     this.controller.start(this.sentences, 0)
     if (origin === 'clipboard') {
       this.clipboardBaselined = true
-      this.lastClipboardSeen = text
+      this.lastClipboardSeen = text.replace(/\r\n?/g, '\n').trim()
+    } else {
+      // A manual request must not be displaced by an old clipboard value.
+      this.clipboardBaselined = false
+      this.lastClipboardSeen = null
     }
   }
 
@@ -523,20 +531,23 @@ export class ReadAloudPlugin {
   private async pollClipboard(): Promise<void> {
     if (!this.autoReadOnCopy || this.pollBusy || this.disposed) return
     this.pollBusy = true
+    const epoch = this.clipboardEpoch
     try {
-      const text = await this.readClipboard()
+      const text = (await this.readClipboard()).replace(/\r\n?/g, '\n').trim()
+      if (this.disposed || epoch !== this.clipboardEpoch) return
       if (!this.clipboardBaselined) {
         // First observation after start: baseline, do not play it.
         this.clipboardBaselined = true
         this.lastClipboardSeen = text
         return
       }
-      if (text === this.lastClipboardSeen || text === this.sourceText) return
+      if (text === this.lastClipboardSeen || text === this.sourceText.replace(/\r\n?/g, '\n').trim()) return
       if (!isPlayable(text)) return
       this.lastClipboardSeen = text
       this.playText(text, 'clipboard')
-    } catch {
+    } catch (err) {
       // Clipboard readers can fail transiently (e.g. locked); retry next tick.
+      this.log(`剪贴板轮询读取失败，保持当前播放：${err instanceof Error ? err.message : String(err)}`)
     } finally {
       this.pollBusy = false
     }

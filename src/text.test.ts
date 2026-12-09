@@ -10,7 +10,7 @@ describe('markdown cleaning', () => {
     const s = prepareSentences('# 标题\n这是 **加粗** 和 *斜体* 与 ~~删除线~~ 以及 `code` 文本。', {
       skipCodeBlocks: true
     })
-    assert.deepEqual(texts(s), ['标题', '这是 加粗 和 斜体 与 删除线 以及 code 文本。'])
+    assert.deepEqual(texts(s), ['标题 这是 加粗 和 斜体 与 删除线 以及 code 文本。'])
   })
 
   test('links keep their text, bare URLs become 链接', () => {
@@ -96,6 +96,14 @@ describe('code blocks', () => {
 })
 
 describe('sentence splitting', () => {
+  test('short heading and fragment join the following sentence, without crossing code', () => {
+    const s = prepareSentences('# 结论\n短句。\n这是后续较长的完整解释，适合放在一次合成中。\n```ts\nx\n```\n下一节。\n这是另一段足够长的正文，应该与小标题合并。', { skipCodeBlocks: true })
+    assert.deepEqual(texts(s), [
+      '结论 短句。 这是后续较长的完整解释，适合放在一次合成中。',
+      '下一节。 这是另一段足够长的正文，应该与小标题合并。'
+    ])
+    assert.equal(codes(s).length, 1)
+  })
   test('splits on CJK terminators', () => {
     const s = prepareSentences('第一句。第二句！第三句？最后；结束。', { skipCodeBlocks: true })
     assert.deepEqual(texts(s), ['第一句。', '第二句！', '第三句？', '最后；', '结束。'])

@@ -152,12 +152,19 @@ describe('loaded state', () => {
   })
 
   test('worker state posts update the badge live', async () => {
-    const host = hostWithState()
+    let starts = 0
+    let stops = 0
+    const host = hostWithState(LOADED_STATE, {
+      'playback.start': () => { starts += 1; return { state: LOADED_STATE } },
+      'playback.stop': () => { stops += 1; return { state: LOADED_STATE } }
+    })
     const view = await mount(panel, { host })
     await view.post('state.changed', {
-      state: { ...LOADED_STATE, status: 'paused', index: 2 }
+      state: { ...LOADED_STATE, status: 'playing', index: 2 }
     })
-    assert.equal(view.find({ role: 'status' })?.text, '已暂停 3/3')
+    assert.equal(view.find({ role: 'status' })?.text, '朗读中 3/3')
+    assert.equal(starts, 0)
+    assert.equal(stops, 0)
     await view.unmount()
   })
 
