@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "read-aloud",
   "name": "Read Aloud",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "在侧边栏逐句朗读 AI 回复：清洗 Markdown 噪音、智能分句、逐句高亮跟读，支持 Edge 神经语音与系统离线语音，可复制即读。为阅读障碍与 ADHD 用户降低长回复的阅读负担。",
   "author": {
     "name": "zhangxiaolong"

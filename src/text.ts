@@ -33,11 +33,11 @@ function stripEmoji(s: string): string {
 function cleanInline(md: string): string {
   let s = md
   // Images: keep the alt text only.
-  s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, (_m, alt: string) => alt)
+  s = s.replace(/!\[([^\[\]]*)\]\([^()]*\)/g, (_m, alt: string) => alt)
   // Reference-style links: [text][ref] -> text.
-  s = s.replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1')
+  s = s.replace(/\[([^\[\]]+)\]\[[^\[\]]*\]/g, '$1')
   // Inline links: [text](url) -> text.
-  s = s.replace(/\[([^\]]+)\]\(([^)]*)\)/g, (_m, text: string, href: string) => {
+  s = s.replace(/\[([^\[\]]+)\]\(([^()]*)\)/g, (_m, text: string, href: string) => {
     // Link text that is itself a bare URL carries no extra information.
     if (/^(https?:\/\/|www\.)\S+$/i.test(text.trim()) || text.trim() === href.trim()) return '链接'
     return text
@@ -47,13 +47,13 @@ function cleanInline(md: string): string {
   // Inline code: keep the code itself, drop backticks.
   s = s.replace(/`([^`]*)`/g, '$1')
   // Bold / strikethrough / italic markers.
-  s = s.replace(/(\*\*\*|___)(.+?)\1/g, '$2')
-  s = s.replace(/(\*\*|__)(.+?)\1/g, '$2')
-  s = s.replace(/~~(.+?)~~/g, '$1')
-  s = s.replace(/(^|[\s(（"“])\*([^*\s][^*]*)\*/g, '$1$2')
-  s = s.replace(/(^|[\s(（"“])_([^_\s][^_]*)_/g, '$1$2')
+  s = s.replace(/\*\*\*([^*\n]+)\*\*\*|___([^_\n]+)___/g, (_m, a: string, b: string) => a || b)
+  s = s.replace(/\*\*([^*\n]+)\*\*|__([^_\n]+)__/g, (_m, a: string, b: string) => a || b)
+  s = s.replace(/~~([^~\n]+)~~/g, '$1')
+  s = s.replace(/(^|[\s(（"“])\*([^*\s\n][^*\n]*)\*/g, '$1$2')
+  s = s.replace(/(^|[\s(（"“])_([^_\s\n][^_\n]*)_/g, '$1$2')
   // Footnote markers and stray brackets like [1].
-  s = s.replace(/\[\^\]\([^)]*\)/g, '')
+  s = s.replace(/\[\^\]\([^()[\]]*\)/g, '')
   s = s.replace(/\[\^?[0-9]{1,3}\]/g, '')
   // Stray HTML tags.
   s = s.replace(/<[^<>\n]{1,120}>/g, '')
@@ -89,6 +89,18 @@ interface Block {
   lines: string[]
 }
 
+function parseFence(line: string): { marker: string; lang: string } | null {
+  const indent = /^ {0,3}/.exec(line)?.[0].length ?? 0
+  const markerChar = line[indent]
+  if (markerChar !== '`' && markerChar !== '~') return null
+  let end = indent
+  for (; end < line.length && line[end] === markerChar; end++) { /* marker run */ }
+  if (end - indent < 3) return null
+  const lang = line.slice(end).trim()
+  if (/\s/.test(lang)) return null
+  return { marker: line.slice(indent, end), lang }
+}
+
 /** Split the source into code-fence blocks and ordinary text blocks. */
 function toBlocks(source: string): Block[] {
   const lines = source.replace(/\r\n?/g, '\n').split('\n')
@@ -102,15 +114,15 @@ function toBlocks(source: string): Block[] {
   }
 
   for (const line of lines) {
-    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})\s*(\S*)\s*$/.exec(line)
+    const fenceMatch = parseFence(line)
     if (fenceMatch && !fence) {
       // Opening fence: remember its marker so ~~~ can close only ~~~.
-      fence = fenceMatch[1]
+      fence = fenceMatch.marker
       pushText()
-      blocks.push({ kind: 'code', lang: fenceMatch[2] || '', lines: [] })
+      blocks.push({ kind: 'code', lang: fenceMatch.lang, lines: [] })
       continue
     }
-    if (fence && fenceMatch && fenceMatch[1].charAt(0) === fence.charAt(0) && fenceMatch[1].length >= fence.length) {
+    if (fence && fenceMatch && fenceMatch.marker.charAt(0) === fence.charAt(0) && fenceMatch.marker.length >= fence.length) {
       // Closing fence.
       fence = null
       continue
@@ -134,30 +146,28 @@ function toBlocks(source: string): Block[] {
  */
 function splitParagraph(paragraph: string): string[] {
   const out: string[] = []
-  let current = ''
   const chars = Array.from(paragraph)
+  let start = 0
 
-  const flush = () => {
-    const piece = current.trim()
-    current = ''
+  const flush = (end: number) => {
+    const piece = chars.slice(start, end).join('').trim()
+    start = end
     if (piece && hasContent(piece)) out.push(piece)
   }
 
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i]
-    current += ch
     if (ch === '\n') {
-      flush()
+      flush(i + 1)
       continue
     }
     if ('。！？!?；;'.includes(ch)) {
       // Swallow a closing quote/paren directly after the terminator.
       const next = chars[i + 1]
       if (next && '）)”"\'」』】'.includes(next)) {
-        current += next
         i++
       }
-      flush()
+      flush(i + 1)
       continue
     }
     if (ch === '.' || ch === '!' || ch === '?' || ch === '…') {
@@ -165,62 +175,44 @@ function splitParagraph(paragraph: string): string[] {
       // and decimals by checking the token before the period.
       const next = chars[i + 1]
       if (next && next !== ' ' && next !== '\t' && next !== '\n') continue
-      const token = /([A-Za-z0-9]+)$/.exec(current.trimEnd())
-      const before = token ? token[1] : ''
-      if (before.length >= 1 && before.length <= 3 && /^[A-Za-z]+$/.test(before) && ch === '.') {
+      let tokenStart = i - 1
+      for (let checked = 0; checked < 4 && tokenStart >= start && /[A-Za-z]/.test(chars[tokenStart]); checked++) tokenStart--
+      const before = chars.slice(tokenStart + 1, i).join('')
+      if (ch === '.' && ['e', 'g', 'Dr', 'Mr', 'Mrs', 'Ms', 'U', 'S'].includes(before)) {
         // "e.g.", "Dr.", "U.S." — skip unless sentence ends here anyway.
         if (i + 1 < chars.length && chars[i + 1] !== '\n') continue
       }
       // A digit before '.' is a decimal/list only when not followed by space.
-      flush()
+      flush(i + 1)
       continue
     }
   }
-  flush()
+  flush(chars.length)
   return out
 }
 
-/** Break over-long sentences at clause separators, closest to the middle first. */
+/** Break over-long sentences at nearby clause separators with a bounded forward scan. */
 function splitLongSentence(sentence: string): string[] {
-  if (Array.from(sentence).length <= MAX_SENTENCE_LENGTH) return [sentence]
+  const chars = Array.from(sentence)
+  if (chars.length <= MAX_SENTENCE_LENGTH) return [sentence]
   const separators = '，、,;：（）()—…'
   const results: string[] = []
-  const queue: string[] = [sentence]
-  while (queue.length) {
-    const piece = queue.shift() as string
-    if (Array.from(piece).length <= MAX_SENTENCE_LENGTH || !hasContent(piece)) {
-      if (hasContent(piece)) results.push(piece.trim())
-      continue
-    }
-    const chars = Array.from(piece)
-    const mid = Math.floor(chars.length / 2)
-    let cut = -1
-    for (let radius = 0; radius < chars.length; radius++) {
-      for (const dir of [-1, 1]) {
-        const idx = mid + dir * radius
-        if (idx <= 0 || idx >= chars.length) continue
-        if (separators.includes(chars[idx])) {
-          cut = idx
-          break
-        }
+  for (let start = 0; start < chars.length;) {
+    let end = Math.min(start + HARD_SENTENCE_CAP, chars.length)
+    if (end - start > MAX_SENTENCE_LENGTH) {
+      let preferred = -1
+      let later = -1
+      for (let i = start + 1; i < end; i++) {
+        if (!separators.includes(chars[i])) continue
+        if (i - start < MAX_SENTENCE_LENGTH) preferred = i + 1
+        else if (later < 0) later = i + 1
       }
-      if (cut >= 0) break
+      end = preferred > 0 ? preferred : later > 0 ? later : end
     }
-    if (cut < 0) {
-      // No separators left: hard-cap the piece.
-      let rest = piece
-      while (Array.from(rest).length > HARD_SENTENCE_CAP) {
-        const charsRest = Array.from(rest)
-        results.push(charsRest.slice(0, HARD_SENTENCE_CAP).join(''))
-        rest = charsRest.slice(HARD_SENTENCE_CAP).join('')
-      }
-      if (hasContent(rest)) results.push(rest)
-      continue
-    }
-    const left = chars.slice(0, cut + 1).join('')
-    const right = chars.slice(cut + 1).join('')
-    queue.unshift(right)
-    queue.unshift(left)
+    if (end <= start) throw new Error('splitLongSentence did not advance')
+    const piece = chars.slice(start, end).join('').trim()
+    if (hasContent(piece)) results.push(piece)
+    start = end
   }
   return results
 }
@@ -273,9 +265,14 @@ export function prepareSentences(source: string, options: PrepareOptions): Sente
     const cleanedLines: string[] = []
     for (const raw of block.lines) {
       let line = raw
-      const heading = /^\s{0,3}(#{1,6})\s+(.*?)(\s+#{0,6})?\s*$/.exec(line)
+      const heading = /^ {0,3}#{1,6}[ \t]+(.*)$/.exec(line)
       if (heading) {
-        line = heading[2]
+        line = heading[1].trimEnd()
+        let markerStart = line.length
+        for (let n = 0; n < 6 && markerStart > 0 && line[markerStart - 1] === '#'; n++) markerStart--
+        if (markerStart < line.length && markerStart > 0 && /[ \t]/.test(line[markerStart - 1])) {
+          line = line.slice(0, markerStart).trimEnd()
+        }
       } else {
         line = line.replace(/^\s{0,3}>\s?/, '') // blockquote
         line = line.replace(/^(\s*)([-*+]|\d{1,3}[.)])\s+/, '$1') // list markers

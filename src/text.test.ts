@@ -166,3 +166,55 @@ describe('isPlayable', () => {
     assert.equal(isPlayable('ok'), true)
   })
 })
+
+describe('long synthetic markdown stays responsive', () => {
+  const options = { skipCodeBlocks: true }
+  const fast = (source: string) => {
+    prepareSentences(source, options) // warm the parser before timing
+    const start = performance.now()
+    const result = prepareSentences(source, options)
+    const elapsed = performance.now() - start
+    assert.equal(elapsed < 50, true, `prepareSentences took ${elapsed.toFixed(1)} ms for ${source.length} characters`)
+    return result
+  }
+
+  test('heading with a long unmatched whitespace suffix', () => {
+    const result = fast('# 甲' + ' '.repeat(19_996) + '乙')
+    assert.equal(texts(result).join('').includes('甲'), true)
+    assert.equal(texts(result).join('').includes('乙'), true)
+  })
+
+  test('unclosed links and footnotes do not rescan the remaining document', () => {
+    const result = fast('['.repeat(10_000) + '甲'.repeat(10_000))
+    assert.equal(texts(result).join('').endsWith('甲'.repeat(100)), true)
+    assert.equal(fast(('[^](').repeat(4_000) + '结束').length > 0, true)
+  })
+
+  test('long unpunctuated text is split without losing characters', () => {
+    const result = fast('甲'.repeat(20_000))
+    assert.equal(texts(result).join(''), '甲'.repeat(20_000))
+    assert.equal(texts(result).every((s) => s.length <= 300), true)
+  })
+
+  test('tables, symbols and an unclosed code fence', () => {
+    const table = Array.from({ length: 200 }, (_, i) => `| 项目${i} | ${'*_`'.repeat(20)} |`).join('\n')
+    const result = fast(table + '\n```ts\n' + 'x'.repeat(10_000))
+    assert.equal(codes(result).length, 1)
+    assert.equal(texts(result)[0].startsWith('项目0'), true)
+    assert.equal(result.length <= MAX_SENTENCES, true)
+  })
+
+  test('long fence marker and repeated emphasis symbols', () => {
+    const result = fast('`'.repeat(10_000) + ' x y\n' + '*_'.repeat(5_000) + '结束')
+    assert.equal(texts(result).some((s) => s.includes('结束')), true)
+  })
+
+  test('unclosed code content is bounded when code reading is enabled', () => {
+    const source = '```txt\n' + '甲'.repeat(20_000)
+    prepareSentences(source, { skipCodeBlocks: false })
+    const start = performance.now()
+    const result = prepareSentences(source, { skipCodeBlocks: false })
+    assert.equal(performance.now() - start < 50, true)
+    assert.equal(texts(result).join(''), '甲'.repeat(20_000))
+  })
+})
