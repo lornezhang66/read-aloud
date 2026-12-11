@@ -1,6 +1,6 @@
 {
   "name": "read-aloud",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "description": "Dev tooling for the Read Aloud Orca plugin. The plugin itself has zero runtime dependencies (Orca loads src/*.ts(x) directly).",
   "scripts": {

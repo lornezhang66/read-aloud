@@ -44,25 +44,28 @@ test('真实网络连播 10 句：无意外中断、低句间延迟、1.75 倍�
     const texts = Array.from({ length: 10 }, (_, i) =>
       `这是连续朗读测试的第${i + 1}句，内容足够完整，能够检查语音合成预取、句间切换和播放状态是否稳定。`
     )
+    texts[1] = texts[0]
     const opts = { rate: 1.75, voice: '' }
     for (let i = 0; i < texts.length; i++) {
+      if (i === 1) speaker.invalidate?.()
       for (let k = i + 1; k <= Math.min(i + 3, texts.length - 1); k++) {
         void speaker.prepare(texts[k], opts)
       }
       assert.equal(await retrySpeak(texts[i], opts), 'done', `第 ${i + 1} 句未正常结束`)
     }
 
-    const starts = events.filter((e) => e.msg.includes('开始播放合成音频')).map((e) => e.t)
+    const starts = events.filter((e) => e.msg.includes('开始播放合成音频'))
     const dones = events.filter((e) => e.msg.includes('播放结束：done')).map((e) => e.t)
     assert.equal(starts.length, 10)
+    assert.equal(starts[1].msg, starts[0].msg, '连续重复句应复用上一句的 MP3 路径')
     assert.equal(dones.length, 10)
     assert.equal(events.filter((e) => e.msg.includes('播放结束：interrupted')).length, 0)
-    const gaps = starts.slice(1).map((start, i) => start - dones[i])
+    const gaps = starts.slice(1).map((start, i) => start.t - dones[i])
     console.log('句间切换耗时:', gaps.join(', '), 'ms')
     assert.equal(gaps.every((gap) => gap < 300), true, `句间切换延迟偏高: ${gaps.join(', ')}ms`)
     assert.equal(events.some((e) => e.msg.includes("rate=1.75 -> prosody rate='+75%'")), true)
   } finally {
-    speaker.dispose()
+    await speaker.dispose()
   }
 })
 
@@ -86,6 +89,6 @@ test('同一文本不同倍速：合成时长随倍速明显缩短', async () =>
     assert.equal(s15 < s10 * 0.8, true, `1.5x 音频未明显缩短: ${s15}B vs ${s10}B`)
     assert.equal(logs.some((l) => l.includes("prosody rate='+50%'")), true)
   } finally {
-    synth.dispose()
+    await synth.dispose()
   }
 })
