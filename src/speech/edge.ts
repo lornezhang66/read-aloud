@@ -236,13 +236,14 @@ class WsClient {
   }
 }
 
-/** Stable mp3 cache file name: content+voice+rate dependent, never reused across rates. */
+/** Stable MP3 name suffix for a sentence, voice and rate. */
 export function edgeCacheName(text: string, voice: string, rate: number): string {
   const hash = crypto.createHash('sha1').update(`${voice}|${rate}|${text}`, 'utf8').digest('hex')
   return `${hash}-r${rate}.mp3`
 }
 
 interface CacheEntry {
+  generation: number
   promise: Promise<string>
 }
 
@@ -252,13 +253,17 @@ interface CacheEntry {
  */
 export class EdgeSynthesizer {
   private readonly dir: string
-  private readonly cache = new Map<string, CacheEntry>()
+  private readonly cache = new Map<string, string>()
+  private readonly pending = new Map<string, CacheEntry>()
+  private readonly writes = new Set<Promise<void>>()
+  private fileSequence = 0
+  private disposal?: Promise<void>
   private readonly log: EdgeLogger
   /** Clock skew vs the service, learned from rejected handshakes (seconds). */
   private skewSeconds = 0
   /** First address family that worked; preferred on later connects. */
   private family: 4 | 6 | undefined = undefined
-  /** Bumped by invalidate(): in-flight results from older generations are dropped. */
+  /** Bumped by invalidate() to skip queued requests the new context did not reuse. */
   private generation = 0
   private active = 0
   private readonly waiters: Array<() => void> = []
@@ -274,28 +279,29 @@ export class EdgeSynthesizer {
     return `${opts.voice || DEFAULT_EDGE_VOICE}|${opts.rate}|${text}`
   }
 
-  /** Serialize synthesis through the concurrency semaphore. */
+  /** Limit concurrent synthesis, handing released slots directly to waiters. */
   private async withSlot<T>(fn: () => Promise<T>): Promise<T> {
     if (this.active >= MAX_CONCURRENT_SYNTH) {
       await new Promise<void>((resolve) => this.waiters.push(resolve))
+    } else {
+      this.active += 1
     }
-    this.active += 1
     try {
       return await fn()
     } finally {
-      this.active -= 1
-      this.waiters.shift()?.()
+      const next = this.waiters.shift()
+      if (next) next()
+      else this.active -= 1
     }
   }
 
   /**
-   * Drops cached + in-flight work that can no longer match the current
-   * (text, voice, rate) context — called on rate/voice/text changes.
+   * Invalidates queued prefetch after a context change. Completed audio and
+   * running requests remain reusable by their exact sentence, voice and rate.
    */
   invalidate(): void {
     this.generation += 1
-    this.cache.clear()
-    this.log(`已取消并清理旧预取缓存（generation=${this.generation}）`)
+    this.log(`已标记旧预取队列失效（generation=${this.generation}）`)
   }
 
   /**
@@ -319,29 +325,34 @@ export class EdgeSynthesizer {
   }
 
   synthesize(text: string, opts: EdgeSynthOptions): Promise<string> {
+    if (this.disposal) return Promise.reject(new Error('Edge 合成器已释放'))
     const key = this.cacheKey(text, opts)
-    const existing = this.cache.get(key)
+    const cached = this.cache.get(key)
+    if (cached) {
+      this.log(`缓存命中，直接复用音频（${opts.rate}x）`)
+      return Promise.resolve(cached)
+    }
+    const existing = this.pending.get(key)
     if (existing) {
-      this.log(`缓存命中，直接复用音频（${key.split('|')[1]}x）`)
+      existing.generation = this.generation
       return existing.promise
     }
-    const gen = this.generation
-    const promise = this.withSlot(async () => {
-      // A queued request may be stale by the time a slot frees up.
-      if (gen !== this.generation) throw new Error('预取已失效（设置已变更）')
-      return this.synthesizeUncached(text, opts)
-    }).catch((err) => {
-      // Do not keep failed promises cached: a later retry should synthesize again.
-      this.cache.delete(key)
-      throw err
-    })
-    // Keep the cache bounded.
-    if (this.cache.size > 100) {
-      const oldest = this.cache.keys().next().value
-      if (oldest !== undefined && oldest !== key) this.cache.delete(oldest)
+    const entry: CacheEntry = {
+      generation: this.generation,
+      promise: Promise.resolve().then(() => this.withSlot(async () => {
+        if (this.disposal || entry.generation !== this.generation) throw new Error('预取已失效')
+        const file = await this.synthesizeUncached(text, opts)
+        if (this.disposal) throw new Error('Edge 合成器已释放')
+        if (this.cache.size >= 100) {
+          const oldest = this.cache.keys().next().value
+          if (oldest !== undefined) this.cache.delete(oldest)
+        }
+        this.cache.set(key, file)
+        return file
+      })).finally(() => this.pending.delete(key))
     }
-    this.cache.set(key, { promise })
-    return promise
+    this.pending.set(key, entry)
+    return entry.promise
   }
 
   private buildHeaders(tokenTimestamp: number): { url: URL; headers: Record<string, string> } {
@@ -371,21 +382,24 @@ export class EdgeSynthesizer {
     // A missing voice name makes the service close the socket (1007); fall back here
     // so no caller can produce an invalid SSML.
     const safeOpts: EdgeSynthOptions = { ...opts, voice: opts.voice || DEFAULT_EDGE_VOICE }
-    const gen = this.generation
-    const file = path.join(this.dir, edgeCacheName(text, safeOpts.voice, safeOpts.rate))
     const audio = await this.requestAudio(text, safeOpts)
-    if (gen !== this.generation) {
-      // The request was invalidated mid-flight (rate/voice/text changed): discard.
-      this.log('合成完成时设置已变更，丢弃过期音频')
-      throw new Error('预取已失效（设置已变更）')
-    }
+    if (this.disposal) throw new Error('Edge 合成器已释放')
     if (!audio.length) throw new Error('Edge 语音服务没有返回音频')
-    await fs.promises.writeFile(file, audio)
+    // Evicted files may still be open in MCI. Publish a fresh path only after writing it.
+    const file = path.join(this.dir, `${++this.fileSequence}-${edgeCacheName(text, safeOpts.voice, safeOpts.rate)}`)
+    const write = fs.promises.writeFile(file, audio, { flag: 'wx' })
+    this.writes.add(write)
+    try {
+      await write
+    } finally {
+      this.writes.delete(write)
+    }
     return file
   }
 
   private requestAudio(text: string, opts: EdgeSynthOptions): Promise<Buffer> {
     return this.requestAudioOnce(text, opts).catch((err: Error & { serverDate?: string; retryFamily?: 4 | 6 }) => {
+      if (this.disposal) throw err
       // A 403 can mean clock skew: learn the offset from the server Date header
       // and retry exactly once with the corrected time.
       if (err.serverDate) {
@@ -414,7 +428,11 @@ export class EdgeSynthesizer {
     const { url, headers } = this.buildHeaders(Date.now() / 1000)
     const started = Date.now()
     let client: WsClient | null = null
-    const cancel = (): void => client?.end(new Error('已取消'))
+    let cancelled = false
+    const cancel = (): void => {
+      cancelled = true
+      client?.end(new Error('已取消'))
+    }
     this.inFlight.add(cancel)
     const ratePct = `+${Math.round((opts.rate - 1) * 100)}%`
     this.log(`开始合成（${Array.from(text).length} 字，voice=${opts.voice || DEFAULT_EDGE_VOICE}, rate=${opts.rate} -> prosody rate='${ratePct}'）`)
@@ -422,6 +440,7 @@ export class EdgeSynthesizer {
       client = await WsClient.connect(url, headers, this.log)
     } catch (err) {
       this.inFlight.delete(cancel)
+      if (cancelled) throw new Error('已取消')
       // Remember which family failed so the retry can try the other one.
       if (!this.family && !forceFamily) {
         const e = err as Error & { retryFamily?: 4 | 6 }
@@ -429,6 +448,11 @@ export class EdgeSynthesizer {
       }
       this.log(`连接失败：${err instanceof Error ? err.message : String(err)}`)
       throw err
+    }
+    if (cancelled) {
+      this.inFlight.delete(cancel)
+      client.end()
+      throw new Error('已取消')
     }
     if (forceFamily) this.family = forceFamily
     return new Promise<Buffer>((resolve, reject) => {
@@ -524,9 +548,18 @@ export class EdgeSynthesizer {
     })
   }
 
-  dispose(): void {
-    // Best-effort cleanup of temp audio files.
-    void fs.promises.rm(this.dir, { recursive: true, force: true }).catch(() => {})
+  dispose(afterPlayback?: void | Promise<void>): Promise<void> {
+    if (this.disposal) return this.disposal
+    // A late network response cannot start a write once disposal begins.
+    this.disposal = Promise.allSettled([afterPlayback, ...this.writes]).then(async () => {
+      try {
+        await fs.promises.rm(this.dir, { recursive: true, force: true, maxRetries: 3 })
+      } catch (err) {
+        this.log(`临时音频目录清理失败：${err instanceof Error ? err.message : String(err)}`)
+      }
+    })
     this.cache.clear()
+    this.cancelPending()
+    return this.disposal
   }
 }

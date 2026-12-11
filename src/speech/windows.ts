@@ -132,7 +132,7 @@ while ($true) {
   $msg = $line | ConvertFrom-Json
   $cmd = [string]$msg.cmd
   if ($cmd -eq 'quit') {
-    [void][Native.WinMM]::mciSendString('close all', $sb, 256, [IntPtr]::Zero)
+    [void][Native.WinMM]::mciSendString('close all', $null, 0, [IntPtr]::Zero)
     break
   }
   if ($cmd -eq 'stop') {
@@ -411,7 +411,8 @@ export class WindowsMp3Player {
   private child: ChildProcess | null = null
   private shell: string | null = null
   private exited = true
-  private starting: Promise<ChildProcess> | null = null
+  private starting: Promise<void> | null = null
+  private closing?: Promise<void>
   private disposed = false
   private stopVersion = 0
   private readonly log: (msg: string) => void
@@ -460,25 +461,29 @@ export class WindowsMp3Player {
     this.protocol.stop()
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
+    if (this.closing) return this.closing
     this.disposed = true
     const child = this.child
-    if (child && !this.exited) {
+    if (!child || this.exited) return Promise.resolve()
+    this.closing = new Promise<void>((resolve) => {
+      const timer = setTimeout(() => killProcess(child), 400)
+      child.once('close', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+      child.stdin?.once('error', () => killProcess(child))
       try {
         writeLine(child, { cmd: 'quit' })
       } catch {
-        // stdin already closed
+        killProcess(child)
       }
-      setTimeout(() => killProcess(child), 400)
-    } else {
-      killProcess(child)
-    }
-    this.child = null
-    this.exited = true
+    })
+    return this.closing
   }
 
-  private async ensureHost(): Promise<ChildProcess> {
-    if (this.child && !this.exited) return this.child
+  private async ensureHost(): Promise<void> {
+    if (this.disposed || (this.child && !this.exited)) return
     if (this.starting) return this.starting
     this.starting = this.spawnHost()
     try {
@@ -488,8 +493,9 @@ export class WindowsMp3Player {
     }
   }
 
-  private async spawnHost(): Promise<ChildProcess> {
+  private async spawnHost(): Promise<void> {
     const shell = this.shell ?? (await resolveWindowsShell())
+    if (this.disposed) return
     this.shell = shell
     this.log(`启动常驻播放进程（${shell}）`)
     const child = spawnLineProcess({
@@ -506,6 +512,5 @@ export class WindowsMp3Player {
     })
     this.child = child
     this.exited = false
-    return child
   }
 }

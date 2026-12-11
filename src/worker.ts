@@ -56,9 +56,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   plugin.activate()
 }
 
-export function deactivate(): void {
-  ReadAloudPlugin.activeInstance?.dispose()
+export async function deactivate(): Promise<void> {
+  const plugin = ReadAloudPlugin.activeInstance
   ReadAloudPlugin.activeInstance = null
+  await plugin?.dispose()
 }
 
 export class ReadAloudPlugin {
@@ -129,14 +130,15 @@ export class ReadAloudPlugin {
     this.ready = this.init()
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
     if (this.pollTimer) clearInterval(this.pollTimer)
     this.pollTimer = null
     this.controller.dispose()
-    for (const speaker of this.speakers.values()) speaker.dispose()
+    const speakers = [...this.speakers.values()]
     this.speakers.clear()
+    await Promise.allSettled([...speakers.map((speaker) => speaker.dispose()), ...this.building.values()])
   }
 
   // ---------- activation steps ----------
@@ -319,6 +321,7 @@ export class ReadAloudPlugin {
         try {
           return await this.speakWithPreferred(text, opts)
         } catch (err) {
+          if (this.disposed) return 'interrupted'
           // "auto" mode: on the first Edge failure, downgrade to the system
           // engine for the rest of the session and speak this sentence right
           // away — the user must never be left in silence with an error.
@@ -366,41 +369,42 @@ export class ReadAloudPlugin {
    * Always reads CURRENT settings — never stale opts from a previous sentence.
    */
   private async prefetchFrom(index: number): Promise<void> {
+    const activePrefetch = this.activePrefetch
     // The very first sentence reaches this hook before the Edge speaker is
     // built (the run loop emits before speakWithPreferred runs), so build it
     // here — this also warms the synthesizer and the resident player.
     const preferred = await resolvePreferredSpeaker(this.engineSetting)
     if (preferred !== 'edge' || this.stickyFailure || this.disposed) return
-    const speaker = (await this.getOrBuild('edge', async () =>
+    const speaker = await this.getOrBuild('edge', async () =>
       ReadAloudPlugin.edgeFactory((m) => this.log(m))
-    )) as EngineSpeaker
-    if (!speaker.prepare || this.disposed) return
+    )
+    if (!speaker?.prepare || this.disposed || activePrefetch !== this.activePrefetch) return
     const opts = { rate: this.rate, voice: this.voice }
     let issued = 0
     for (let k = 1; k <= PREFETCH_LOOKAHEAD; k++) {
-      if (this.activePrefetch.size >= PREFETCH_CONCURRENCY) break
+      if (activePrefetch.size >= PREFETCH_CONCURRENCY) break
       const sentence = this.sentences[index + k]
       if (!sentence || sentence.kind !== 'text') continue
       const key = `${opts.voice}|${opts.rate}|${sentence.text}`
-      if (this.activePrefetch.has(key)) continue
-      this.activePrefetch.add(key)
+      if (activePrefetch.has(key)) continue
+      activePrefetch.add(key)
       issued += 1
       this.log(`后台预取第 ${index + k + 1}/${this.sentences.length} 句（rate=${opts.rate}）`)
       void speaker
-        .prepare!(sentence.text, opts)
-        .finally(() => this.activePrefetch.delete(key))
+        .prepare(sentence.text, opts)
+        .finally(() => activePrefetch.delete(key))
     }
-    if (issued) this.log(`预取队列已补充（在飞 ${this.activePrefetch.size} 个）`)
+    if (issued) this.log(`预取队列已补充（在飞 ${activePrefetch.size} 个）`)
   }
 
-  /** Drops cached/in-flight prefetch audio whose (voice, rate, text) went stale. */
+  /** Invalidates queued prefetch for an old playback context. */
   private invalidatePrefetch(reason: string): void {
-    this.activePrefetch.clear()
+    this.activePrefetch = new Set()
     this.lastPrefetchIndex = -1
     const speaker = this.currentEdgeSpeaker()
     if (speaker) {
       speaker.invalidate?.()
-      this.log(`预取缓存已失效并清理：${reason}`)
+      this.log(`旧预取队列已标记失效：${reason}`)
     }
   }
 
@@ -413,14 +417,16 @@ export class ReadAloudPlugin {
     // trying Edge again — otherwise sentence 2 fails after sentence 1 fell back.
     const useEdge = preferred === 'edge' && !(this.engineSetting === 'auto' && this.stickyFailure)
     if (preferred === 'fake' || !preferred) {
-      const fake = (await this.getOrBuild('fake', async () => new FakeSpeakerWrapper())) as EngineSpeaker
+      const fake = await this.getOrBuild('fake', async () => new FakeSpeakerWrapper())
+      if (!fake) return 'interrupted'
       this.engineActive = 'fake'
       this.engineLabel = fake.label
       this.pushState()
       return fake.speak(text, opts)
     }
     if (useEdge) {
-      const edge = (await this.getOrBuild('edge', async () => ReadAloudPlugin.edgeFactory((m) => this.log(m)))) as EngineSpeaker
+      const edge = await this.getOrBuild('edge', async () => ReadAloudPlugin.edgeFactory((m) => this.log(m)))
+      if (!edge) return 'interrupted'
       this.engineActive = 'edge'
       this.engineLabel = `Edge 神经语音（${edgeVoiceLabel(this.voice)}）`
       edge.prewarm?.()
@@ -431,6 +437,7 @@ export class ReadAloudPlugin {
       return edge.speak(text, opts)
     }
     const system = await this.getOrBuild('system', ReadAloudPlugin.systemFactory)
+    if (this.disposed) return 'interrupted'
     if (!system) throw new Error('未找到可用的系统离线语音（Windows SAPI / macOS say / Linux espeak）')
     this.engineActive = system.id
     this.engineLabel = system.label
@@ -444,6 +451,7 @@ export class ReadAloudPlugin {
     key: string,
     build: () => Promise<EngineSpeaker | null>
   ): Promise<EngineSpeaker | null> {
+    if (this.disposed) return null
     const existing = this.speakers.get(key)
     if (existing) return existing
     // Concurrent callers (prefetch + playback) must share one build, or two
@@ -452,6 +460,10 @@ export class ReadAloudPlugin {
     if (inflight) return inflight
     const promise = (async () => {
       const built = await build()
+      if (this.disposed) {
+        await built?.dispose()
+        return null
+      }
       if (built) this.speakers.set(key, built)
       return built
     })().finally(() => this.building.delete(key))

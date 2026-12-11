@@ -16,13 +16,13 @@ export interface EngineSpeaker extends Speaker {
   readonly label: string
   /** Prefetch synthesis (edge only; optional). Resolves when the synth settles. */
   prepare?(text: string, opts: { rate: number; voice: string }): Promise<void>
-  /** Drops cached/in-flight audio that can no longer match current settings (edge only). */
+  /** Invalidates obsolete queued prefetch work (edge only). */
   invalidate?(): void
   /** Aborts in-flight network prefetches but keeps cached files (edge only). */
   cancelPending?(): void
   /** Warms the resident playback host so its cold start overlaps synthesis (edge only). */
   prewarm?(): void
-  dispose(): void
+  dispose(): void | Promise<void>
 }
 
 const EDGE_VOICE_LABELS: Record<string, string> = {
@@ -100,9 +100,9 @@ export class EdgeSpeaker implements EngineSpeaker {
     this.player.stop()
   }
 
-  dispose(): void {
-    this.player.dispose()
-    this.synth.dispose()
+  dispose(): Promise<void> {
+    this.generation += 1
+    return this.synth.dispose(this.player.dispose())
   }
 }
 
